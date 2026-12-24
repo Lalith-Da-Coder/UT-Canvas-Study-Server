@@ -1,5 +1,6 @@
 import os, re, time, html, hashlib, json, requests
 from pathlib import Path
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from typing import Any, Callable, ParamSpec, TypedDict, Literal
@@ -47,6 +48,7 @@ BASE_DIR: Path = Path(__file__).resolve().parent
 COURSES_DIR: Path = BASE_DIR / "courses"
 COURSES_DIR.mkdir(parents=True, exist_ok=True)
 STATUS_FILE: Path = BASE_DIR / "status.json"
+HISTORY_FILE: Path = BASE_DIR / "history.json"
 
 
 mcp: MCPServer = MCPServer("UT Canvas Study Server")
@@ -82,6 +84,60 @@ def _parse_ids(uid: str, url: str) -> tuple[Literal["assignment", "event"], str,
 def _norm(s: str) -> str:
     return re.sub(r"[^a-z0-9]", "", s.lower())
 
+def _event_to_json(e: Event) -> dict[str, Any]:
+    return {**e, "start": e["start"].isoformat()}
+
+def _event_from_json(d: dict[str, Any]) -> Event | None:
+    try: 
+        return Event(
+            uid=str(d["uid"]), id=str(d["id"]),
+            kind="assignment" if d["kind"] == "assignment" else "event", title=str(d["title"]), 
+            course=str(d["course"]), course_id=str(d["course_id"]),
+            start=datetime.fromisoformat(d["start"]), all_day=bool(d["all_day"]),
+            url=str(d["url"]), description=str(d["description"])
+        )
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def _load_history() -> dict[str, Event]:
+    try: 
+        raw : dict[str, Any] = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+    out: dict[str, Event] = {}
+    for d in raw.get("events", []):
+        e: Event | None = _event_from_json(d)
+        if e is not None:
+            out[e["uid"]] = e
+    return out
+
+def _save_history(events: dict[str, Event]) -> None:
+    ordered: list[Event] = sorted(events.values(), key=lambda e: e["start"])
+    payload: dict[str, Any] = {"version": 1, "events": [_event_to_json(e) for e in ordered]}
+    tmp: Path = HISTORY_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(HISTORY_FILE)
+
+
+def _merge_history(fresh: list[Event]) -> list[Event]:
+    archive: dict[str, Event] = _load_history()
+    if not fresh:
+        return sorted(archive.values(), key=lambda e: e["start"])
+    fresh_by_uid: dict[str, Event] = {e["uid"]: e for e in fresh}
+    horizon: datetime = min(e["start"] for e in fresh)
+    merged: dict[str, Event] = {
+        uid: e for uid, e in archive.items()
+            if uid in fresh_by_uid or e["start"] < horizon
+    }
+    merged.update(fresh_by_uid)
+    if merged != archive:
+        try: 
+            _save_history(merged)
+        except OSError:
+            pass
+    return sorted(merged.values(), key=lambda e: e["start"])
+
 def _load_events() -> list[Event]:
     if not ICS_URL:
         raise RuntimeError("CANVAS_ICS_URL environment variable not set")
@@ -95,6 +151,9 @@ def _load_events() -> list[Event]:
     except Exception:
         if _cache["events"]:
             return _cache["events"]
+        offline: list[Event] = sorted(_load_history().values(), key=lambda e: e["start"])
+        if offline:
+            return offline
         raise
 
     events: list[Event] = []
@@ -113,9 +172,9 @@ def _load_events() -> list[Event]:
             "description": _clean_html(c.get("DESCRIPTION", "")),
         })
 
-    events.sort(key = lambda e: e["start"])
-    _cache.update(t=time.time(), events=events)
-    return events
+    merged: list[Event] = _merge_history(events)
+    _cache.update(t=time.time(), events=merged)
+    return merged
 
 def _load_status() -> Status:
     try: 
@@ -498,6 +557,21 @@ def read_course_file(course: str, filename: str, max_chars: int = 20000) -> str:
     if len(text) > max_chars:
         text = text[:max_chars] + f"\n\n[truncated, {len(text)} chars total]"
     return text or "(no extractable text)"
+
+@mcp.tool()
+@_guard
+def get_archive_info() -> str:
+    _load_events()
+    archive: dict[str, Event] = _load_history()
+    if not archive:
+        return "Archive is Empty."
+    ordered: list[Event] = sorted(archive.values(), key=lambda e: e["start"])
+    per_course: Counter[str] = Counter(e["course"] for e in ordered)
+    first: str = ordered[0]["start"].strftime("%b %d %Y")
+    last: str = ordered[-1]["start"].strftime("%b %d %Y")
+    lines: list[str] = [f"{len(ordered)} events archived, {first} -> {last}"]
+    lines += [f"  {course}: {n}" for course, n in sorted(per_course.items())]
+    return "\n".join(lines)
 
 if __name__ == "__main__":
     mcp.run()

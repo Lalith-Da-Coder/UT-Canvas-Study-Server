@@ -16,6 +16,7 @@ It needs **no Canvas API token**. It reads your private Canvas **calendar feed (
 | `get_workload` | Open assignments per day, flagging crunch days (3+ due) |
 | `search_events` | Keyword search across titles, courses and descriptions |
 | `list_courses` | Courses in the feed and the local study folder each one maps to |
+| `get_archive_info` | How much history is stored locally, its date range, and events per course |
 | `mark_done` / `mark_open` | Track completion locally |
 | `add_note` / `get_notes` | Attach persistent notes to an assignment |
 | `study_plan` | One assignment's deadline, time left, description, your notes, competing work, and matching course files |
@@ -92,7 +93,8 @@ Folder names are matched to Canvas course names ignoring spaces, punctuation and
 
 ## How it works
 
-- Fetches the `.ics` feed and caches it for 10 minutes. If a refresh fails, it serves the last good copy.
+- Fetches the `.ics` feed and caches it for 10 minutes. If a refresh fails, it serves the last good copy, or the local archive if nothing is cached.
+- **Keeps a history archive.** Canvas's feed only covers a rolling window, so every refresh is merged into `history.json`. Items that age out of the feed stay in the archive, and all tools (including `get_recent_deadlines` with a large `days_back`, and `search_events` with `include_past`) read from the merged set. The feed always wins for events it still contains, so renames and reschedules are picked up; an archived item that disappears while still inside the feed's date range is treated as deleted in Canvas and removed; an empty feed never prunes anything.
 - Parses titles like `HW 3 [CS 314 12345]` into assignment and course, and reads Canvas ids from the event UID and URL.
 - **All-day items are treated as due at the end of that day**, not midnight, so they aren't flagged overdue early.
 - Completion marks and notes are stored in `status.json` next to the script (written atomically), keyed by the feed's event id.
@@ -101,9 +103,19 @@ Folder names are matched to Canvas course names ignoring spaces, punctuation and
 ## Limitations
 
 - **The feed has no submission status, scores or grades.** "Open" means *not marked done by you*. Items past their due date show `[OVERDUE?]` because the feed can't tell whether you submitted them.
-- **The feed only covers a rolling window around today**, roughly the last few weeks plus upcoming items. Older items fall out of it for good, so you can't look back over a whole semester. Items that fall out can no longer be matched to their notes in `status.json`.
+- **The feed only covers a rolling window around today**, roughly the last few weeks plus upcoming items. The history archive keeps everything the server has *seen*, but it can't recover anything that fell out of the feed before it first ran, and it only grows when the server runs. If you go a month without using it, a month of items can age out unrecorded. To avoid gaps, refresh weekly (see below).
 - Descriptions in the feed are often short; use the link on each item for the full assignment page.
 - Canvas's feed format is only as stable as Canvas. If ids or courses ever come out wrong, check `_parse_ids` and `_split_summary` in `canvas_mcp.py`.
+
+## Keeping the archive gap-free (optional)
+
+The archive only records what the server sees, so a scheduled refresh keeps history complete even in weeks you don't use Claude. Create a weekly task in Windows Task Scheduler that runs (with `CANVAS_ICS_URL` set in the task's environment, or in a small `.bat` wrapper):
+
+```powershell
+C:\path\to\ut_canvas_mcp\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, r'C:\path\to\ut_canvas_mcp'); import canvas_mcp; canvas_mcp._load_events()"
+```
+
+Then ask Claude `get_archive_info` to confirm the event count and date range are growing.
 
 ## Troubleshooting
 
@@ -118,7 +130,7 @@ Folder names are matched to Canvas course names ignoring spaces, punctuation and
 
 ## Privacy
 
-- `status.json` and `courses/` hold personal data and are in `.gitignore`, as are `.venv/` and `__pycache__/`.
+- `status.json`, `history.json` and `courses/` hold personal data and are in `.gitignore`, as are `.venv/` and `__pycache__/`.
 - The feed URL lives only in your Claude config (`~/.claude.json` or the Desktop config). Keep those files private.
 - The server only makes one outbound request: fetching your Canvas feed.
 
@@ -129,4 +141,5 @@ canvas_mcp.py      the server (all tools)
 requirements.cfg   pinned dependencies (pip install -r)
 courses/           your local study materials (git-ignored)
 status.json        done marks and notes (created on first use, git-ignored)
+history.json       archive of every event the feed has shown (created on first refresh, git-ignored)
 ```
